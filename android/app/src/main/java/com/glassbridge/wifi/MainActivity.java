@@ -9,13 +9,13 @@ import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
-import android.net.wifi.p2p.WifiP2pConfig;
-import android.net.wifi.p2p.WifiP2pGroup;
+import android.net.wifi.p2p.WifiP2pInfo;
 import android.net.wifi.p2p.WifiP2pManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.Gravity;
-import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -29,16 +29,18 @@ public class MainActivity extends Activity {
     private WifiP2pManager.Channel channel;
     private BroadcastReceiver receiver;
     private boolean receiverRegistered;
-    private TextView groupStatus, networkName, passphrase, proxyStatus;
+    private TextView groupStatus, networkName, passphrase, hostIp, proxyStatus;
     private LinearLayout root, panel;
     private int themeIndex = 0;
     private final int[] backgrounds = {0xFF07111F, 0xFF101827, 0xFF151126, 0xFF08201F, 0xFF1C1C1C};
     private final int[] accents = {0xFF66E6D0, 0xFF7DB7FF, 0xFFC6A0FF, 0xFF8CE0A1, 0xFFFFC078};
+    private final Handler handler = new Handler(Looper.getMainLooper());
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         p2p = (WifiP2pManager) getSystemService(Context.WIFI_P2P_SERVICE);
-        channel = p2p.initialize(this, getMainLooper(), null);
+        if (p2p != null) channel = p2p.initialize(this, getMainLooper(), () ->
+                groupStatus.setText("Wi-Fi Direct channel disconnected. Reopen the app and try again."));
         buildUi();
         registerWifiReceiver();
         requestWifiPermissions();
@@ -59,8 +61,7 @@ public class MainActivity extends Activity {
         TextView title = text("GlassBridge", 32, Color.WHITE);
         title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         root.addView(title);
-        TextView subtitle = text("Wi-Fi Direct + manual proxy", 14, 0xFFB6C4D6);
-        root.addView(subtitle);
+        root.addView(text("Wi-Fi Direct + manual proxy", 14, 0xFFB6C4D6));
 
         panel = card();
         root.addView(panel, marginParams(0, 24, 0, 0));
@@ -71,14 +72,22 @@ public class MainActivity extends Activity {
         Button create = button("Create Wi-Fi Direct group");
         create.setOnClickListener(v -> createGroup());
         panel.addView(create, matchParams());
+        Button refresh = button("Refresh connection details");
+        refresh.setOnClickListener(v -> refreshGroupInfo());
+        panel.addView(refresh, marginParams(0, 8, 0, 0));
         Button remove = button("Remove group");
         remove.setOnClickListener(v -> removeGroup());
         panel.addView(remove, marginParams(0, 8, 0, 0));
-        networkName = text("Network name: not available", 13, 0xFFD7E1EF);
+        networkName = text("Network name: waiting for group…", 13, 0xFFD7E1EF);
         networkName.setPadding(0, dp(16), 0, dp(4));
         panel.addView(networkName);
-        passphrase = text("Password: not available", 13, 0xFFD7E1EF);
+        passphrase = text("Password: waiting for group…", 13, 0xFFD7E1EF);
+        passphrase.setPadding(0, dp(4), 0, dp(4));
         panel.addView(passphrase);
+        hostIp = text("Host IP address: waiting for group…", 14, 0xFF66E6D0);
+        hostIp.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        hostIp.setPadding(0, dp(8), 0, dp(4));
+        panel.addView(hostIp);
 
         LinearLayout proxyCard = card();
         root.addView(proxyCard, marginParams(0, 16, 0, 0));
@@ -96,7 +105,7 @@ public class MainActivity extends Activity {
         LinearLayout guide = card();
         root.addView(guide, marginParams(0, 16, 0, 0));
         guide.addView(text("CONNECT A CLIENT", 12, accents[themeIndex]));
-        guide.addView(text("1. Create a Wi-Fi Direct group and connect the other device to it.\n2. Start the proxy service on this phone.\n3. On the client, set the Wi-Fi network's manual proxy to the group-owner IP and port 8282.\n4. This prototype supports HTTP and HTTPS CONNECT only for apps that respect Android's manual proxy setting.", 13, 0xFFD7E1EF));
+        guide.addView(text("1. Turn Wi-Fi on. Create a Wi-Fi Direct group above (this is not the phone's normal Mobile Hotspot).\n2. Connect the second device to the Wi-Fi Direct network using the displayed name and password.\n3. Tap Refresh connection details. Use the Host IP shown above and port 8282.\n4. On the second device, open that Wi-Fi network's advanced settings and set Proxy to Manual. Enter the Host IP and port 8282.\n5. Start the proxy on this phone. This prototype supports HTTP and HTTPS CONNECT for apps that honor manual proxy settings; it is not a full Wi-Fi repeater.", 13, 0xFFD7E1EF));
 
         LinearLayout appearance = card();
         root.addView(appearance, marginParams(0, 16, 0, 0));
@@ -144,9 +153,7 @@ public class MainActivity extends Activity {
         return b;
     }
 
-    private LinearLayout.LayoutParams matchParams() {
-        return new LinearLayout.LayoutParams(-1, -2);
-    }
+    private LinearLayout.LayoutParams matchParams() { return new LinearLayout.LayoutParams(-1, -2); }
 
     private LinearLayout.LayoutParams marginParams(int l, int t, int r, int b) {
         LinearLayout.LayoutParams p = matchParams();
@@ -175,32 +182,75 @@ public class MainActivity extends Activity {
         return Build.VERSION.SDK_INT < 23 || checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
     }
 
+    @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(requestCode, permissions, results);
+        if (requestCode == REQUEST_WIFI_PERMISSIONS) {
+            if (hasWifiPermission()) refreshGroupInfo();
+            else groupStatus.setText("Permission denied. Allow Nearby devices / Location permission in Android Settings.");
+        }
+    }
+
+    private String reasonText(int reason) {
+        if (reason == WifiP2pManager.BUSY) return "Android Wi-Fi Direct is busy. Turn off any existing hotspot, wait 10 seconds, then retry.";
+        if (reason == WifiP2pManager.ERROR) return "Android reported an internal Wi-Fi Direct error. Toggle Wi-Fi off/on and retry.";
+        if (reason == WifiP2pManager.P2P_UNSUPPORTED) return "This phone or its current firmware does not support Wi-Fi Direct.";
+        return "Android error code: " + reason + ". Check Wi-Fi, permissions and existing hotspot connections.";
+    }
+
     private void createGroup() {
         if (!hasWifiPermission()) { requestWifiPermissions(); return; }
-        groupStatus.setText("Creating group…");
+        if (p2p == null || channel == null) { groupStatus.setText("Wi-Fi Direct is unavailable on this phone."); return; }
+        groupStatus.setText("Requesting Wi-Fi Direct group…");
         p2p.createGroup(channel, new WifiP2pManager.ActionListener() {
-            public void onSuccess() { groupStatus.setText("Group creation requested. Waiting for Android…"); refreshGroupInfo(); }
-            public void onFailure(int reason) { groupStatus.setText("Could not create group. Error code: " + reason); }
+            public void onSuccess() {
+                groupStatus.setText("Group request accepted. Waiting for Android to create it…");
+                handler.postDelayed(() -> refreshGroupInfo(), 1200);
+                handler.postDelayed(() -> refreshGroupInfo(), 3500);
+            }
+            public void onFailure(int reason) { groupStatus.setText("Could not create group. " + reasonText(reason)); }
         });
     }
 
     private void removeGroup() {
         if (!hasWifiPermission()) { requestWifiPermissions(); return; }
+        if (p2p == null || channel == null) return;
         p2p.removeGroup(channel, new WifiP2pManager.ActionListener() {
-            public void onSuccess() { groupStatus.setText("Group removed."); networkName.setText("Network name: not available"); passphrase.setText("Password: not available"); }
-            public void onFailure(int reason) { groupStatus.setText("Remove failed. Error code: " + reason); }
+            public void onSuccess() {
+                groupStatus.setText("Wi-Fi Direct group removed.");
+                networkName.setText("Network name: —");
+                passphrase.setText("Password: —");
+                hostIp.setText("Host IP address: —");
+            }
+            public void onFailure(int reason) { groupStatus.setText("Remove failed. " + reasonText(reason)); }
         });
     }
 
     private void refreshGroupInfo() {
-        if (!hasWifiPermission()) return;
+        if (!hasWifiPermission() || p2p == null || channel == null) return;
         p2p.requestGroupInfo(channel, group -> {
-            if (group == null) { groupStatus.setText("No active group yet. Connect a peer, then refresh by reopening this screen."); return; }
-            groupStatus.setText("Group active · Owner: " + (group.isGroupOwner() ? "This phone" : "Another device"));
-            networkName.setText("Network name: " + group.getNetworkName());
-            if (Build.VERSION.SDK_INT >= 29) passphrase.setText("Password: " + group.getPassphrase());
-            else passphrase.setText("Password: Android does not expose it on this version.");
+            if (group == null) {
+                groupStatus.setText("No active Wi-Fi Direct group. Create a group, wait a few seconds, then refresh.");
+                networkName.setText("Network name: —");
+                passphrase.setText("Password: —");
+            } else {
+                groupStatus.setText("Group active · Owner: " + (group.isGroupOwner() ? "This phone" : "Another device"));
+                networkName.setText("Network name: " + group.getNetworkName());
+                if (Build.VERSION.SDK_INT >= 29) {
+                    String key = group.getPassphrase();
+                    passphrase.setText("Password: " + (key == null || key.isEmpty() ? "Not exposed by this device" : key));
+                } else passphrase.setText("Password: Android does not expose it on this version.");
+            }
         });
+        p2p.requestConnectionInfo(channel, info -> updateHostAddress(info));
+    }
+
+    private void updateHostAddress(WifiP2pInfo info) {
+        if (info != null && info.groupFormed && info.groupOwnerAddress != null) {
+            String address = info.groupOwnerAddress.getHostAddress();
+            hostIp.setText("Host IP address: " + address);
+        } else {
+            hostIp.setText("Host IP address: waiting for group connection…");
+        }
     }
 
     private void registerWifiReceiver() {
@@ -210,7 +260,9 @@ public class MainActivity extends Activity {
                 if (WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION.equals(action)) {
                     int state = intent.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1);
                     groupStatus.setText(state == WifiP2pManager.WIFI_P2P_STATE_ENABLED ? "Wi-Fi Direct is enabled." : "Enable Wi-Fi to use Wi-Fi Direct.");
-                } else if (WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION.equals(action)) refreshGroupInfo();
+                } else if (WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION.equals(action)) {
+                    handler.postDelayed(() -> refreshGroupInfo(), 700);
+                }
             }
         };
         IntentFilter filter = new IntentFilter();
@@ -222,9 +274,14 @@ public class MainActivity extends Activity {
     }
 
     private void startProxy() {
-        Intent intent = new Intent(this, ProxyService.class);
-        if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent); else startService(intent);
-        proxyStatus.setText("Starting · TCP port 8282");
+        try {
+            Intent intent = new Intent(this, ProxyService.class);
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent); else startService(intent);
+            proxyStatus.setText("Starting proxy · TCP port 8282");
+            Toast.makeText(this, "Proxy start requested", Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            proxyStatus.setText("Could not start proxy: " + e.getClass().getSimpleName());
+        }
     }
 
     private void stopProxy() {
@@ -232,8 +289,13 @@ public class MainActivity extends Activity {
         proxyStatus.setText("Stopped · TCP port 8282");
     }
 
-    @Override protected void onResume() { super.onResume(); if (p2p != null && hasWifiPermission()) refreshGroupInfo(); }
+    @Override protected void onResume() {
+        super.onResume();
+        if (p2p != null && hasWifiPermission()) refreshGroupInfo();
+    }
+
     @Override protected void onDestroy() {
+        handler.removeCallbacksAndMessages(null);
         if (receiverRegistered) { try { unregisterReceiver(receiver); } catch (Exception ignored) {} }
         super.onDestroy();
     }
